@@ -104,6 +104,21 @@ then the same image conversation continued in place: prompt 975, cached 968, TTF
 Unit tests: `cargo test --release` in `frontend/` — 68 + 2 tests pass, including new
 `image_sessions_match_by_ids_and_keep_text_sessions` and `an_image_session_survives_a_save_and_load`.
 
+## Follow-up: text turns after image turns (`plan_ids`)
+
+With `ENCODING=1214`, every text request takes `SessionTable::plan_ids()` (the token-id matcher),
+not `plan()`. `plan_ids()` measured the shared prefix in *text bytes* via `ends` and filtered on
+`shared_bytes >= MIN_SHARED`. An image session has no text/ends, so `shared_bytes` was 0: when a
+text turn arrived after an image turn, the image session won `common` (largest token-id prefix) but
+was then filtered out, and the request fell back to a cold prefill (`cached 0`, ~40 s for 350k
+tokens). `plan_image` alone did not cover this path.
+
+Fixed in `plan_ids()` too: the `MIN_SHARED` filter accepts `common >= MIN_SHARED` (ids) as well as
+`shared_bytes`, and the in-place test uses `common + PROMPT_SLACK >= prompt_ids_len` for an image
+session (empty `ends`). Verified on the live ring: text A (3 010 tokens) -> image B (3 978,
+cached 3 072) -> text C after the image (3 036, **cached 3 010**) -> image D (4 007, cached 4 006).
+Unit test `plan_ids_matches_an_image_session_by_its_common_ids`.
+
 ## Deploying
 
 ```bash

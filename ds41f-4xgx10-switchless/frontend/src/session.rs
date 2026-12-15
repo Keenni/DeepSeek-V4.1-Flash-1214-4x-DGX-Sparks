@@ -376,13 +376,21 @@ impl SessionTable {
                 continue;
             }
             let shared_bytes = s.ends.get(common - 1).copied().unwrap_or(0);
-            let in_place = !s.busy && shared_bytes + PROMPT_SLACK >= s.prompt_len;
+            let in_place = !s.busy
+                && if !s.ends.is_empty() {
+                    shared_bytes + PROMPT_SLACK >= s.prompt_len
+                } else if s.prompt_ids_len > 0 {
+                    // an image session has no text/ends: measure its prompt in ids
+                    common + PROMPT_SLACK >= s.prompt_ids_len
+                } else {
+                    false
+                };
             let key = (common, in_place, s.last_used, id);
             if top.map_or(true, |(bid, bcommon, _, bip, blu)| key > (bcommon, bip, blu, bid)) {
                 top = Some((id, common, shared_bytes, in_place, s.last_used));
             }
         }
-        let best = top.filter(|&(_, _, shared_bytes, _, _)| shared_bytes >= MIN_SHARED);
+        let best = top.filter(|&(_, common, shared_bytes, _, _)| common >= MIN_SHARED || shared_bytes >= MIN_SHARED);
         let mut plan = match best {
             None => Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 },
             Some((sid, common, _, in_place, _)) => {
@@ -819,5 +827,25 @@ mod tests {
         assert_eq!(p2.session_id, p1.session_id, "a loaded image session continues in place");
         assert_eq!(p2.reused, 123);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plan_ids_matches_an_image_session_by_its_common_ids() {
+        // A text request that follows an image turn (1214 encoding always uses plan_ids) must be
+        // able to fork from the image session even though the image session has no text/ends.
+        let mut t = SessionTable::new(8, 1000);
+        let prompt: Vec<u32> = (1..=100).collect();
+        let mut image_ids = prompt.clone();
+        image_ids.extend(std::iter::repeat(129264u32).take(40));
+        image_ids.extend_from_slice(&[7, 8]);
+        let (p1, _) = t.plan_image(image_ids.clone());
+        t.finish_image(p1.session_id, &image_ids, &[9, 10]);
+        // next text request: same first 100 ids, then a new message without the image
+        let mut text_ids = prompt.clone();
+        text_ids.extend_from_slice(&[50, 51, 52]);
+        let (p2, _) = t.plan_ids(text_ids.clone());
+        assert_eq!(p2.base_session_id, p1.session_id, "text turn forks from the image session");
+        assert_eq!(p2.reused, 100);
+        assert_eq!(p2.matched, p1.session_id);
     }
 }

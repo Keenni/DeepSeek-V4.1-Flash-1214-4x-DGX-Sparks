@@ -103,6 +103,19 @@ prompt 975，cached 968，TTFT 0.173 s。
 `image_sessions_match_by_ids_and_keep_text_sessions` 与
 `an_image_session_survives_a_save_and_load`）。
 
+### 补充修复：图片轮之后的文本轮（`plan_ids`）
+
+`ENCODING=1214` 下所有文本请求走 `SessionTable::plan_ids()`（按 token-id 匹配），不是 `plan()`。
+`plan_ids()` 原来用 `ends` 把共享前缀换算成文本字节数，并以 `shared_bytes >= MIN_SHARED` 过滤。
+图片 session 没有 text/ends，`shared_bytes` 恒为 0：图片轮之后的文本轮到来时，图片 session 的
+`common`（token-id 公共前缀）最大被选为 top，却又在 `best` 过滤时被丢掉，于是整条请求退回冷
+prefill（`cached 0`，350k tokens 约 40 秒）。只修 `plan_image` 覆盖不到这条路径。
+
+`plan_ids()` 已一并修复：`MIN_SHARED` 过滤同时接受 `common >= MIN_SHARED`（按 id 数）；in-place
+判定对图片 session（`ends` 为空）改用 `common + PROMPT_SLACK >= prompt_ids_len`。线上实测：
+文本 A（3 010 tokens）→ 带图 B（3 978，cached 3 072）→ 图片轮之后的文本 C（3 036，**cached 3 010**）
+→ 带图 D（4 007，cached 4 006）。单元测试 `plan_ids_matches_an_image_session_by_its_common_ids`。
+
 ### 部署
 
 ```bash
