@@ -892,6 +892,8 @@ pub(crate) struct Gen {
     first_token: Option<Instant>,
     /// this request in the `context_tokens` gauge until DONE (or until it is dropped)
     context: Option<ContextShare>,
+    /// true for a request whose prompt carries images (its session holds ids only)
+    image: bool,
 }
 
 impl Gen {
@@ -1011,13 +1013,7 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    let evicted = self.app.sessions.lock().unwrap().finish(
-                        self.session_id,
-                        &self.prompt_text,
-                        &self.prompt_ids,
-                        &self.ids,
-                        &self.app.tok,
-                    );
+                    let evicted = self.finish_session();
                     for s in evicted {
                         self.app.engine.release(s);
                     }
@@ -1115,19 +1111,26 @@ impl Gen {
     }
 }
 
+impl Gen {
+    /// Record the session after this request: an image session holds ids only (its text does
+    /// not spell them), a text session its text and ids.
+    fn finish_session(&self) -> Vec<u64> {
+        let mut t = self.app.sessions.lock().unwrap();
+        if self.image {
+            t.finish_image(self.session_id, &self.prompt_ids, &self.ids)
+        } else {
+            t.finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok)
+        }
+    }
+}
+
 impl Drop for Gen {
     fn drop(&mut self) {
         if !self.done {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            let evicted = self.app.sessions.lock().unwrap().finish(
-                self.session_id,
-                &self.prompt_text,
-                &self.prompt_ids,
-                &self.ids,
-                &self.app.tok,
-            );
+            let evicted = self.finish_session();
             for s in evicted {
                 self.app.engine.release(s);
             }
@@ -1292,12 +1295,13 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         received_at,
         t0: Instant::now(),
         first_token: None,
+        image: false,
     })
 }
 
 /// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
-/// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
-/// never sees, so text requests' prefix reuse is untouched.
+/// their spans, and a session of its own (KEEP) matched by token ids through SessionTable::plan_image, so
+/// image turns reuse their prefix like text turns do. Its session stays out of the text matcher.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
@@ -1329,39 +1333,59 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let session_id = (1u64 << 63) | u64::from_str_radix(&app.random_hex(15), 16).unwrap_or(1);
+    let (plan, released) = app.sessions.lock().unwrap().plan_image(ids);
+    for s in released {
+        app.engine.release(s);
+    }
+    let guard = PlanGuard {
+        app: app.clone(),
+        session_id: plan.session_id,
+        base_session_id: plan.base_session_id,
+        active: true,
+    };
     let submit = Submit {
         req_id: 0,
-        session_id,
-        base_session_id: 0,
+        session_id: plan.session_id,
+        base_session_id: plan.base_session_id,
         seed: p.seed.unwrap_or(0),
         temperature: p.temperature,
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
         flags: crate::protocol::FLAG_IMAGES
+            | FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 },
         n_top_logprobs: p.top_logprobs,
-        prefix_hint: 0,
+        prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
+        prompt: plan.ids.clone(),
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e))?;
+    let (req_id, rx) = match app.engine.submit(submit) {
+        Ok(x) => {
+            guard.disarm();
+            x
+        }
+        Err(e) => {
+            drop(guard);
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
+        }
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept)",
-        ids.len()
+        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; plan: {}",
+        plan.ids.len(),
+        plan.describe(p.prompt.len())
     );
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
-        session_id,
+        session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
-        context: Some(ContextShare::new(&app.context_tokens, ids.len())),
-        prompt_ids: ids,
+        context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
+        prompt_ids: plan.ids,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -1383,6 +1407,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         received_at,
         t0: Instant::now(),
         first_token: None,
+        image: true,
     })
 }
 

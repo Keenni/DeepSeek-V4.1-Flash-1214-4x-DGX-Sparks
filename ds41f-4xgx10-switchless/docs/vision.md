@@ -24,8 +24,10 @@ decode: untouched (no flag, no branch, same graphs)
   bf16 rounding. http(s) URLs are fetched with a size cap and only from public addresses (no SSRF into the LAN).
 - **dsfront**: with `--vision-addr HOST:PORT`, `image_url` and `image` parts are accepted (without it they are
   refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). An image
-  request gets a session of its own that is not kept and never enters the text session table, so text prefix reuse
-  is unaffected (and image turns are not prefix-cached; v1).
+  request gets a session of its own that is kept across turns (`FLAG_KEEP`) and matched by token ids
+  (`SessionTable::plan_image`); it stays out of the text matcher (an image prompt's text does not spell its expanded
+  ids), so text prefix reuse is unaffected while image turns reuse their prefix like text turns
+  ([image-prefix-reuse.md](image-prefix-reuse.md)).
 - **Protocol**: `SubmitFlags::kFlagImages = 8`; after `prompt[]`: `u32 n`, `ImageSpan {u32 start, u32 rows,
   u64 hash}[n]`, then the rows. A text SUBMIT is byte-identical to before.
 - **Engine**: rank 0 checks that every span covers image ids only, broadcasts the spans and rows (`kCmdImages`,
@@ -212,9 +214,8 @@ python3 tools/vision/smoke_video.py http://127.0.0.1:PORT/v1/chat/completions cl
 With a clip showing known codes in successive scenes, add `--expected 1111 2222 3333` to assert
 their order. The live smoke script needs Pillow; generating or decoding clips on the client is not required.
 
-## Not done (v1)
+## Not done
 
-- No prefix reuse for image turns (each image request prefills its whole prompt).
 - Images are encoded one at a time on one GPU; no batching across requests.
 - `input_image` (Responses API) and audio parts are refused.
 

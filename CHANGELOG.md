@@ -55,6 +55,11 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
   - Batched `HEAD4` (`R16`/`R32`), `DSGB10_DRAFT_MAXB=4`, batched `Draft::accept_batch()`, fused DSpark `all_reduce_hc`, nonlinear Dinkelbach `R <= 16` batch row allocator, and `k_gemv_fp8<MT=2>` stack-spill elimination.
   - Packed BF16×2 decode `indexer.cu`, tensor-core prefill compressor (`compressor_emit_p`), strided prefill `index_p` (`DSGB10_PF_IDX_STRIDE=1`), small-chunk `ffn_p` fusion (`ced_replay -4 ms`), and compressed `w2` scales in `k_moe_down_g`.
 
+## Unreleased
+
+- **Prefix reuse for image turns (`frontend/src/{session.rs,server.rs}`, `docs/image-prefix-reuse.md`):**
+  - `SessionTable::plan_image` matches image requests by token-id prefix; `finish_image` stores their ids (no text/ends); `load` restores image sessions across a dsfront restart.
+  - `start_images` now plans through the session table and sends `FLAG_KEEP`, so an image turn continues its session in place (or forks from the text session when the image is new) instead of prefilling the whole prompt with `cached 0`. In a 335k-token session with one screenshot, TTFT drops from ~40 s to ~0.1–0.3 s per turn.
 ## v1.1 (2026-12-14)
 
 - **`ENCODING=1214` default (`tokenize_prompt` control-token boundaries):**
